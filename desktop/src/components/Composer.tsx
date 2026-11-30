@@ -9,7 +9,7 @@ import {
   useState,
   type KeyboardEvent,
 } from "react";
-import { type Channel, MAX_FILE_SIZE, MAX_FILES, type PublicUser } from "../lib/api";
+import { type Channel, MAX_FILE_SIZE, MAX_FILES, MAX_MEDIA_SIZE, maxSizeFor, type PublicUser } from "../lib/api";
 import { displayName } from "../lib/format";
 import { useChat } from "../state/ChatProvider";
 import { channelMessages, findMessage } from "../state/chat";
@@ -21,6 +21,7 @@ import { EmojiPicker } from "./EmojiPicker";
 import { StickerPicker } from "./StickerPicker";
 import { CreatePollDialog } from "./Polls";
 import { CreateGameDialog } from "./Games";
+import { AddWatchPartyDialog } from "./WatchParty";
 import { AIImageDialog } from "./AI";
 import { createPortal } from "react-dom";
 import { FileCard, formatSize, useObjectUrls } from "./MessageParts";
@@ -62,16 +63,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [attachOpen, setAttachOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
   const [gameOpen, setGameOpen] = useState(false);
+  const [watchPartyOpen, setWatchPartyOpen] = useState(false);
   const [drawOpen, setDrawOpen] = useState(false);
   const attachRef = useRef<HTMLDivElement>(null);
   // Bình chọn: chỉ ở dòng chính của kênh (tin nhắn riêng được mã hoá đầu cuối)
   const canPoll = !parentId && !isDM(channel);
+  // Nghe chung / Xem chung: chỉ ở dòng chính của kênh
+  const canWatchParty = !parentId && !isDM(channel);
   // Trò chơi: dòng chính; tin nhắn riêng chỉ có trò 2 người
   const canGame = !parentId;
   // AI chỉ trong kênh (tin nhắn riêng mã hoá đầu cuối, máy chủ không đọc được)
   const aiOn = !isDM(channel) && !!state.ai;
   const canDraw = aiOn && !!state.ai?.image && !parentId;
-  const hasMenu = canPoll || canGame;
+  const hasMenu = canPoll || canGame || canWatchParty;
   useEffect(() => {
     if (!attachOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -138,8 +142,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const addFiles = useCallback((incoming: File[]) => {
     if (incoming.length === 0) return;
-    const tooBig = incoming.filter((f) => f.size > MAX_FILE_SIZE);
-    const ok = incoming.filter((f) => f.size <= MAX_FILE_SIZE);
+    const tooBig = incoming.filter((f) => f.size > maxSizeFor(f));
+    const ok = incoming.filter((f) => f.size <= maxSizeFor(f));
     setFiles((cur) => {
       const next = [...cur, ...ok];
       if (next.length > MAX_FILES) {
@@ -148,7 +152,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }
       setFileError(
         tooBig.length
-          ? `${tooBig.map((f) => `“${f.name}”`).join(", ")} lớn hơn ${formatSize(MAX_FILE_SIZE)}, không gửi được.`
+          ? `${tooBig.map((f) => `“${f.name}”`).join(", ")} quá lớn, không gửi được (tối đa ${formatSize(MAX_FILE_SIZE)}, video/âm thanh ${formatSize(MAX_MEDIA_SIZE)}).`
           : null,
       );
       return next;
@@ -215,7 +219,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const update = (v: string) => {
     setText(v);
-    if (v.trim()) notifyTyping(channel.id);
+    if (v.trim()) notifyTyping(channel.id, parentId);
   };
 
   const trimmed = text.trim();
@@ -311,7 +315,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   />
                   <span className="mention-option-name">Trợ lý AI</span>
                   <span className="mention-option-sub">
-                    Hỏi gì cũng được{state.ai?.image ? ", hoặc “vẽ …” để tạo ảnh" : ""}
+                    {state.ai?.image ? "Hỏi đáp, “vẽ …” ra ảnh" : "Hỏi gì cũng được"}
                   </span>
                 </>
               ) : s.kind === "all" ? (
@@ -347,6 +351,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {gameOpen &&
         createPortal(
           <CreateGameDialog channelId={channel.id} dm={isDM(channel)} onClose={() => setGameOpen(false)} />,
+          document.body,
+        )}
+      {watchPartyOpen &&
+        createPortal(
+          <AddWatchPartyDialog channelId={channel.id} onClose={() => setWatchPartyOpen(false)} />,
           document.body,
         )}
       {stickerOpen && (
@@ -445,6 +454,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   >
                     <Icon name="game" size={17} />
                     Chơi game
+                  </button>
+                )}
+                {canWatchParty && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAttachOpen(false);
+                      setWatchPartyOpen(true);
+                    }}
+                  >
+                    <Icon name="play" size={17} />
+                    Nghe nhạc / Xem chung
                   </button>
                 )}
               </div>

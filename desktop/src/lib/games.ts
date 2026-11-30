@@ -10,9 +10,26 @@ export type WerewolfState = {
   roles: Record<string, WerewolfRole>;
   votes?: Record<string, number>;
   composition: Partial<Record<WerewolfRole, number>>;
+  /** Bộ vai tự chọn: cần ít nhất chừng này người. */
+  cast_min?: number;
   hunter?: number;
-  opts: { day_seconds: number; night_seconds: number; hide_roles: boolean };
+  opts: { day_seconds: number; night_seconds: number; hide_roles: boolean; cast?: WerewolfCast };
+  /** Kênh chat của bầy Sói, chỉ lộ cho mọi người khi hết ván. */
+  wolf_chat?: WolfLine[];
 };
+
+export type WolfLine = { from: number; text: string; at: string };
+
+/** Bộ vai chủ phòng tự chọn (số Sói, có/không các vai đặc biệt); còn lại là Dân làng. */
+export type WerewolfCast = Partial<Record<Exclude<WerewolfRole, "villager">, number>>;
+
+export const CAST_SPECIALS = ["seer", "guard", "witch", "hunter"] as const;
+
+/** Số người ít nhất cho một bộ vai: đủ chỗ cho mọi vai và Sói ít hơn phe còn lại (khớp castMin bên Go). */
+export function castMin(cast: WerewolfCast): number {
+  const used = Object.values(cast).reduce((a, k) => a + (k ?? 0), 0);
+  return Math.max(used, 2 * (cast.wolf ?? 1) + 1, 4);
+}
 
 export type WerewolfMe = {
   role?: WerewolfRole;
@@ -26,6 +43,7 @@ export type WerewolfMe = {
   heal_left?: boolean;
   poison_left?: boolean;
   victim?: number;
+  wolf_chat?: WolfLine[];
 };
 
 export type SpyState = {
@@ -59,8 +77,11 @@ export type CaroState = {
 };
 
 export type RpsChoice = "rock" | "paper" | "scissors";
+export const RPS_BET_LEVELS = [0, 50, 100, 200, 500, 1000] as const;
 export type RpsState = {
   best_of: number;
+  bet?: number;
+  pot?: number;
   score: [number, number];
   rounds: { picks: [RpsChoice | "", RpsChoice | ""]; winner: number }[];
   ready: [boolean, boolean];
@@ -103,7 +124,9 @@ export type XiangqiMove = {
 };
 
 export type XiangqiState = {
-  opts?: { turn_minutes: number; first: string };
+  opts?: { turn_minutes: number; first: string; bet_amount?: number };
+  bet_amount?: number;
+  pot?: number;
   board: string;
   turn_color: "r" | "b";
   turn_player_id: number;
@@ -158,6 +181,96 @@ export const ROLE_INFO: Record<WerewolfRole, { name: string; icon: string; team:
   },
 };
 
+export const BAUCUA_SYMBOLS = [
+  { id: "bau", name: "Bầu", icon: "🍐" },
+  { id: "cua", name: "Cua", icon: "🦀" },
+  { id: "tom", name: "Tôm", icon: "🦐" },
+  { id: "ca", name: "Cá", icon: "🐟" },
+  { id: "ga", name: "Gà", icon: "🐓" },
+  { id: "nai", name: "Nai", icon: "🦌" },
+];
+
+export type BauCuaState = {
+  phase: "" | "betting" | "reveal";
+  dealer_id: number;
+  roll_no: number;
+  rolls_per_dealer: number;
+  dealer_order: number[];
+  chips: Record<number, number>;
+  loans: Record<number, number>;
+  bets: Record<number, Record<string, number>>;
+  dice: string[];
+  last_result: Record<number, number>;
+  history: string[][];
+  net: Record<number, number>;
+  busts: Record<number, number>;
+  last_bust?: number;
+  last_bust_amount?: number;
+};
+
+/* ---------- Poker Texas Hold'em (khớp game/poker.go) ---------- */
+
+/** Lá bài: hạng "23456789TJQKA" + chất "shdc", ví dụ "As", "Td". */
+export type PokerCard = string;
+
+export const POKER_BUY_INS = [100, 200, 500, 1000, 2000, 5000] as const;
+
+export type PokerPhase = "" | "preflop" | "flop" | "turn" | "river" | "showdown";
+
+export type PokerSeat = {
+  id: number;
+  stack: number;
+  bet: number;
+  in_hand: boolean;
+  folded: boolean;
+  all_in: boolean;
+  away: boolean;
+  out: boolean;
+  last?: string;
+  cards: number;
+  net: number;
+};
+
+export type PokerResult = {
+  pots: { amount: number; winners: number[]; hand?: string }[];
+  shown?: Record<string, PokerCard[]>;
+  hands?: Record<string, string>;
+  best?: Record<string, PokerCard[]>;
+  won: Record<string, number>;
+  showdown: boolean;
+  busted?: number[];
+};
+
+export type PokerState = {
+  opts: { buy_in: number; turn_seconds: number; blind_up: number };
+  phase: PokerPhase;
+  hand_no: number;
+  sb: number;
+  bb: number;
+  next_blinds: number;
+  button_id: number;
+  sb_id: number;
+  bb_id: number;
+  seats: PokerSeat[];
+  board: PokerCard[];
+  pot: number;
+  cur_bet: number;
+  turn_id: number;
+  result?: PokerResult;
+};
+
+export type PokerMe = {
+  hole: PokerCard[];
+  hand_name?: string;
+  to_call: number;
+  can_check: boolean;
+  can_call: boolean;
+  can_raise: boolean;
+  min_to: number;
+  max_to: number;
+  away: boolean;
+};
+
 export const GAME_INFO: Record<GameKind, { title: string; icon: string; players: string; blurb: string }> = {
   station: {
     title: "Trạm Vũ Trụ",
@@ -200,6 +313,17 @@ export const GAME_INFO: Record<GameKind, { title: string; icon: string; players:
     icon: "🪖",
     players: "2 người",
     blurb: "Cờ tướng 9×10, luật chuẩn: cản mắt tượng, cản chân mã, pháo nhảy ngòi, lộ diện tướng.",
+  },  baucua: {
+    title: "Bầu cua tôm cá",
+    icon: "🎲",
+    players: "2–10 người",
+    blurb: "Đặt cược 6 con vật, cái xoay vòng, cháy túi thì vay ngân hàng. Cược bằng xu trong ví.",
+  },
+  poker: {
+    title: "Poker Texas Hold'em",
+    icon: "🃏",
+    players: "2–9 người · cược xu",
+    blurb: "Hold'em không giới hạn, luật quốc tế. Mua vào bằng xu trong ví, ai giữ chip tới cuối ăn cả bàn. Có hướng dẫn cho người mới.",
   },
 };
 
@@ -232,11 +356,18 @@ export function myTurn(g: GameView | undefined, meId: number): string | null {
       return (g.state as CaroState | undefined)?.turn === meId ? "Tới lượt bạn đánh" : null;
     case "chess": {
       const s = g.state as ChessState | undefined;
-      return s?.turn_player_id === meId ? "Tới lượt bạn đi cờ" : null;
+      return s?.turn_player_id === meId ? "Tới lượt bạn đi" : null;
     }
     case "xiangqi": {
       const s = g.state as XiangqiState | undefined;
-      return s?.turn_player_id === meId ? "Tới lượt bạn đi cờ" : null;
+      return s?.turn_player_id === meId ? "Tới lượt bạn đi" : null;
+    }
+
+    case "poker": {
+      const s = g.state as PokerState | undefined;
+      const me = g.me as PokerMe | undefined;
+      if (me?.away) return "Bạn đang vắng mặt, bấm Quay lại";
+      return s?.turn_id === meId ? "Tới lượt bạn" : null;
     }
     case "rps": {
       const i = g.players.findIndex((p) => p.id === meId);

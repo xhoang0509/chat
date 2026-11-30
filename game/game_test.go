@@ -3,6 +3,7 @@ package game
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -519,5 +520,127 @@ func TestSpyTimeoutsAndSpyWin(t *testing.T) {
 func TestFold(t *testing.T) {
 	if fold("Cà Phê") != "caphe" || !strings.Contains(fold("uống CA PHE sữa"), fold("Cà phê")) {
 		t.Fatal("fold")
+	}
+}
+
+func TestWerewolfCustomCast(t *testing.T) {
+	ps := players(6)
+	g, _ := New("werewolf", ps[0], json.RawMessage(`{"cast":{"wolf":2,"seer":1,"witch":1,"villager":9,"hunter":7}}`), t0)
+	w := g.r.(*werewolf)
+	if want := map[string]int{roleWolf: 2, roleSeer: 1, roleWitch: 1, roleHunter: 1}; !maps.Equal(w.Opts.Cast, want) {
+		t.Fatalf("cast not normalised: %v", w.Opts.Cast)
+	}
+	for _, p := range ps[1:4] {
+		act(t, g, p, "join", nil)
+	}
+	// 4 người, 2 Sói: Sói không ít hơn phe Dân
+	if err := tryAct(g, ps[0], "start", nil); err == nil {
+		t.Fatal("2 wolves with 4 players must not start")
+	}
+	if err := tryAct(g, ps[1], "setup", json.RawMessage(`{"cast":{"wolf":1}}`)); err == nil {
+		t.Fatal("only host changes setup")
+	}
+	act(t, g, ps[0], "setup", json.RawMessage(`{"day_seconds":60,"cast":{"wolf":1,"guard":1}}`))
+	if w.Opts.DaySeconds != 60 || !maps.Equal(w.Opts.Cast, map[string]int{roleWolf: 1, roleGuard: 1}) {
+		t.Fatalf("setup not applied: %+v", w.Opts)
+	}
+	act(t, g, ps[0], "start", nil)
+	count := map[string]int{}
+	for _, r := range w.Roles {
+		count[r]++
+	}
+	if !maps.Equal(count, map[string]int{roleWolf: 1, roleGuard: 1, roleVillager: 2}) {
+		t.Fatalf("roles dealt: %v", count)
+	}
+	if err := tryAct(g, ps[0], "setup", json.RawMessage(`{}`)); err == nil {
+		t.Fatal("setup after start")
+	}
+}
+
+func TestWerewolfWolfChat(t *testing.T) {
+	g, ps := newGame(t, "werewolf", 7, "")
+	act(t, g, ps[0], "start", nil)
+	w := g.r.(*werewolf)
+	wolves := byRole(w, ps, roleWolf)
+	others := byRole(w, ps, roleVillager)
+	if err := tryAct(g, others[0], "wolf_chat", json.RawMessage(`{"text":"hi"}`)); err == nil {
+		t.Fatal("villager must not use wolf chat")
+	}
+	act(t, g, wolves[0], "wolf_chat", json.RawMessage(`{"text":"  cắn ai đây  "}`))
+	if err := tryAct(g, wolves[0], "wolf_chat", json.RawMessage(`{"text":"spam"}`)); err == nil {
+		t.Fatal("rate limit")
+	}
+	_, me := w.view(wolves[1].ID)
+	if lines := me.(wwMe).WolfChat; len(lines) != 1 || lines[0].Text != "cắn ai đây" {
+		t.Fatalf("wolf mate should read chat: %v", lines)
+	}
+	pub, me := w.view(others[0].ID)
+	if me.(wwMe).WolfChat != nil || pub.(wwPublic).WolfChat != nil {
+		t.Fatal("wolf chat leaked to villager")
+	}
+}
+
+func TestWerewolfVoice(t *testing.T) {
+	g, ps := newGame(t, "werewolf", 7, "")
+	if !g.HasVoice() {
+		t.Fatal("werewolf has voice")
+	}
+	// phòng chờ: ai cũng nghe nhau; người xem (không chơi) không có thoại
+	if v := g.View(ps[1].ID).Voice; v == nil || len(v.Talk) != 6 || len(v.Hear) != 6 {
+		t.Fatalf("lobby voice: %+v", v)
+	}
+	if g.View(99).Voice != nil || g.View(0).Voice != nil {
+		t.Fatal("non-players get no voice")
+	}
+	act(t, g, ps[0], "start", nil)
+	w := g.r.(*werewolf)
+	wolves := byRole(w, ps, roleWolf)
+	villagers := byRole(w, ps, roleVillager)
+	seer := byRole(w, ps, roleSeer)[0]
+
+	// đêm: chỉ Sói nghe nhau
+	if !g.CanHear(wolves[0].ID, wolves[1].ID) || !g.CanHear(wolves[1].ID, wolves[0].ID) {
+		t.Fatal("wolves talk at night")
+	}
+	if g.CanHear(wolves[0].ID, seer.ID) || g.CanHear(seer.ID, villagers[0].ID) || g.CanHear(villagers[0].ID, wolves[0].ID) {
+		t.Fatal("only wolves talk at night")
+	}
+	if v := g.View(seer.ID).Voice; len(v.Talk) != 0 || len(v.Hear) != 0 {
+		t.Fatalf("seer is silent at night: %+v", v)
+	}
+	if v := g.View(wolves[0].ID).Voice; len(v.Talk) != 1 || v.Talk[0] != wolves[1].ID {
+		t.Fatalf("wolf talks to mate only: %+v", v)
+	}
+	w.Phase = "witch"
+	if g.CanHear(seer.ID, villagers[0].ID) || !g.CanHear(wolves[0].ID, wolves[1].ID) {
+		t.Fatal("witch turn is still night")
+	}
+
+	// ngày: người sống nói với cả làng; người chết chỉ nói với người chết nhưng vẫn nghe cả làng
+	w.Phase = "day"
+	w.Dead[villagers[0].ID] = true
+	if !g.CanHear(seer.ID, wolves[0].ID) || !g.CanHear(seer.ID, villagers[0].ID) {
+		t.Fatal("alive talk to everyone by day")
+	}
+	if g.CanHear(villagers[0].ID, seer.ID) {
+		t.Fatal("the dead cannot talk to the living")
+	}
+	w.Dead[villagers[1].ID] = true
+	if !g.CanHear(villagers[0].ID, villagers[1].ID) {
+		t.Fatal("the dead talk to each other")
+	}
+	w.Phase = "night"
+	if g.CanHear(wolves[0].ID, villagers[0].ID) || !g.CanHear(villagers[0].ID, villagers[1].ID) {
+		t.Fatal("night: dead hear only the dead")
+	}
+	// Thợ săn đang ngắm bắn được nói với cả làng
+	w.Phase, w.Hunter = "hunter", villagers[0].ID
+	if !g.CanHear(villagers[0].ID, seer.ID) {
+		t.Fatal("hunter's last words")
+	}
+	// hết ván: mọi người nói chuyện lại
+	w.Status = Ended
+	if !g.CanHear(villagers[1].ID, seer.ID) || !g.CanHear(seer.ID, wolves[0].ID) {
+		t.Fatal("everyone talks after the game")
 	}
 }

@@ -82,6 +82,7 @@ export function PinDialog({ mode: initial, onClose }: { mode: PinMode; onClose: 
             onChange={(e) => setPin(e.target.value)}
             autoComplete={mode === "unlock" ? "current-password" : "new-password"}
             autoFocus
+            data-autofocus
             minLength={MIN_PIN}
             maxLength={128}
           />

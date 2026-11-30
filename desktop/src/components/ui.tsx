@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useSheetDrag } from "../lib/sheet";
 import type { PublicUser } from "../lib/api";
 import { displayName, initials, userHue } from "../lib/format";
 
@@ -59,21 +60,30 @@ type DialogProps = {
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  /** Lớp thêm cho hộp thoại (cỡ riêng…). */
+  className?: string;
 };
 
 /** Dùng <dialog> gốc: có sẵn khoá focus, đóng bằng Esc, nền mờ. */
-export function Dialog({ title, onClose, children, wide }: DialogProps) {
+export function Dialog({ title, onClose, children, wide, className }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  useSheetDrag(ref, onClose);
 
   useEffect(() => {
     const d = ref.current;
-    if (d && !d.open) d.showModal();
+    if (!d || d.open) return;
+    // showModal() tự focus nút đầu tiên (nút ✕) và autoFocus của React chạy lúc hộp thoại còn
+    // đóng nên không ăn. Đánh dấu ô cần gõ bằng data-autofocus; không có thì focus chính hộp thoại.
+    d.showModal();
+    const wanted = d.querySelector<HTMLElement>("[data-autofocus]");
+    if (wanted) wanted.focus();
+    else d.focus();
   }, []);
 
   return (
     <dialog
       ref={ref}
-      className={`dialog${wide ? " dialog-wide" : ""}`}
+      className={`dialog${wide ? " dialog-wide" : ""}${className ? ` ${className}` : ""}`}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -89,6 +99,7 @@ export function Dialog({ title, onClose, children, wide }: DialogProps) {
       onTouchEnd={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}
       aria-labelledby="dialog-title"
+      tabIndex={-1}
     >
       <div className="dialog-body">
         <header className="dialog-header">
@@ -130,9 +141,40 @@ const paths: Record<string, ReactNode> = {
   send: <path d="M4 12 20 4l-4 16-4-7-8-1ZM12 13l8-9" />,
   refresh: <path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" />,
   arrowDown: <path d="M12 5v14M6 13l6 6 6-6" />,
+  chevronDown: <path d="M6 9l6 6 6-6" />,
+  chevronUp: <path d="M6 15l6-6 6 6" />,
+  bot: (
+    <>
+      <rect x="4" y="8" width="16" height="12" rx="3" />
+      <path d="M12 8V4M9 13v1M15 13v1M2 13v3M22 13v3" />
+      <circle cx="12" cy="3.5" r="0.5" />
+    </>
+  ),
   arrowUp: <path d="M12 19V5M6 11l6-6 6 6" />,
   arrowLeft: <path d="M19 12H5M11 6l-6 6 6 6" />,
   play: <path d="M8 5.5v13l11-6.5-11-6.5Z" fill="currentColor" />,
+  pause: <path d="M7 5h3.2v14H7zM13.8 5H17v14h-3.2z" fill="currentColor" stroke="none" />,
+  skipNext: (
+    <>
+      <path d="M5 5.5v13l10-6.5-10-6.5Z" fill="currentColor" />
+      <path d="M18.5 5v14" />
+    </>
+  ),
+  skipPrev: (
+    <>
+      <path d="M19 5.5v13L9 12l10-6.5Z" fill="currentColor" />
+      <path d="M5.5 5v14" />
+    </>
+  ),
+  repeat: <path d="M17 3l3 3-3 3M4 12v-2a4 4 0 0 1 4-4h12M7 21l-3-3 3-3M20 12v2a4 4 0 0 1-4 4H4" />,
+  logOut: <path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11" />,
+  music: (
+    <>
+      <path d="M9 18V5l11-2v13" />
+      <circle cx="6.5" cy="18" r="2.5" />
+      <circle cx="17.5" cy="16" r="2.5" />
+    </>
+  ),
   smilePlus: (
     <>
       <path d="M20.5 11.5A8.5 8.5 0 1 1 12.5 3.5" />
@@ -203,6 +245,8 @@ const paths: Record<string, ReactNode> = {
   reply: <path d="M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />,
   forward: <path d="m15 14 5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />,
   pin: <path d="M9 4h6l-1 6 3 3H7l3-3-1-6ZM12 13v7" />,
+  expand: <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />,
+  shrink: <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />,
   more: (
     <>
       <circle cx="5.5" cy="12" r="1.3" fill="currentColor" />
@@ -237,6 +281,18 @@ const paths: Record<string, ReactNode> = {
   videoOff: (
     <>
       <path d="M15.5 11V8.5a2 2 0 0 0-2-2H8M3.6 7.2A2 2 0 0 0 3 8.5v7a2 2 0 0 0 2 2h8.5a2 2 0 0 0 1.7-1M15.5 10.5l5-3v9M3 3l18 18" />
+    </>
+  ),
+  screen: (
+    <>
+      <rect x="3" y="4.5" width="18" height="12" rx="2" />
+      <path d="M8.5 20h7M12 16.5V20" />
+    </>
+  ),
+  screenOff: (
+    <>
+      <rect x="3" y="4.5" width="18" height="12" rx="2" />
+      <path d="M8.5 20h7M12 16.5V20M9.5 8l5 5M14.5 8l-5 5" />
     </>
   ),
   mic: (
@@ -307,5 +363,18 @@ export function FormError({ children }: { children: ReactNode }) {
     <p className="form-error" role="alert">
       {children}
     </p>
+  );
+}
+
+/** Màn trống: icon trong vòng tròn, một câu nói đang trống gì, một câu chỉ cách làm. */
+export function EmptyState({ icon, title, children }: { icon: string; title: string; children?: ReactNode }) {
+  return (
+    <div className="empty-state">
+      <span className="empty-state-icon" aria-hidden>
+        <Icon name={icon} size={22} />
+      </span>
+      <p className="empty-state-title">{title}</p>
+      {children && <p className="empty-state-hint">{children}</p>}
+    </div>
   );
 }

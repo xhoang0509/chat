@@ -104,6 +104,14 @@ type rules interface {
 	normalize()
 }
 
+type optionValidator interface {
+	validateOptions() error
+}
+
+type cancelBlocker interface {
+	blockCancelPlaying() error
+}
+
 // Info: thông tin hiển thị của một trò.
 type Info struct {
 	Kind  string `json:"kind"`
@@ -118,6 +126,8 @@ var titles = map[string]string{
 	"rps":      "Oẳn tù tì",
 	"chess":    "Cờ vua",
 	"xiangqi":  "Cờ tướng",
+	"baucua":   "Bầu cua tôm cá",
+	"poker":    "Poker Texas Hold'em",
 }
 
 // Title: tên trò chơi để hiển thị ("" nếu không có trò này).
@@ -139,6 +149,10 @@ func newRules(kind string) rules {
 		return &chess{}
 	case "xiangqi":
 		return &xiangqi{}
+	case "baucua":
+		return &baucua{}
+	case "poker":
+		return &poker{}
 	}
 	return nil
 }
@@ -157,6 +171,16 @@ func New(kind string, host Player, opts json.RawMessage, now time.Time) (*Game, 
 	if o := r.options(); o != nil && len(opts) > 0 && string(opts) != "null" {
 		if err := json.Unmarshal(opts, o); err != nil {
 			return nil, Error("Tuỳ chọn không hợp lệ.")
+		}
+	}
+	if v, ok := r.(interface{ validate() error }); ok {
+		if err := v.validate(); err != nil {
+			return nil, err
+		}
+	}
+	if v, ok := r.(optionValidator); ok {
+		if err := v.validateOptions(); err != nil {
+			return nil, err
 		}
 	}
 	r.normalize()
@@ -191,9 +215,17 @@ func (g *Game) Limits() (min, max int) { return g.r.limits() }
 func (g *Game) Result() string         { return g.r.base().Result }
 func (g *Game) Winners() []int64       { return append([]int64(nil), g.r.base().Winners...) }
 func (g *Game) HostID() int64          { return g.r.base().HostID }
-func (g *Game) touch()                 { g.r.base().Version++ }
-func shuffle[T any](s []T)             { rand.Shuffle(len(s), func(i, j int) { s[i], s[j] = s[j], s[i] }) }
-func pick[T any](s []T) T              { return s[rand.IntN(len(s))] }
+
+// BetAmount trả về mức cược mỗi người chơi của ván (0 nếu là ván giao hữu).
+func (g *Game) BetAmount() int64 {
+	if bt, ok := g.r.(interface{ betAmount() int64 }); ok {
+		return bt.betAmount()
+	}
+	return 0
+}
+func (g *Game) touch()     { g.r.base().Version++ }
+func shuffle[T any](s []T) { rand.Shuffle(len(s), func(i, j int) { s[i], s[j] = s[j], s[i] }) }
+func pick[T any](s []T) T  { return s[rand.IntN(len(s))] }
 
 // Act: p bấm một hành động. Hành động chung: join, leave, start, cancel; còn lại do từng trò xử lý.
 // Lỗi kiểu Error là câu báo cho người chơi.
@@ -232,6 +264,9 @@ func (g *Game) Act(p Player, action string, data json.RawMessage, now time.Time)
 			return Error("Chủ phòng không rời được, hãy huỷ phòng.")
 		}
 		b.Players = append(b.Players[:i], b.Players[i+1:]...)
+		if st, ok := g.r.(staked); ok {
+			st.removePlayer(p.ID)
+		}
 	case "start":
 		if b.Status != Lobby {
 			return Error("Ván đã bắt đầu rồi.")
@@ -245,9 +280,28 @@ func (g *Game) Act(p Player, action string, data json.RawMessage, now time.Time)
 		if err := g.begin(now); err != nil {
 			return err
 		}
+	case "setup":
+		su, ok := g.r.(lobbySetup)
+		if !ok || b.Status != Lobby {
+			return Error("Không đổi được tuỳ chọn lúc này.")
+		}
+		if p.ID != b.HostID {
+			return Error("Chỉ chủ phòng mới đổi được tuỳ chọn.")
+		}
+		if err := su.setup(data); err != nil {
+			return err
+		}
 	case "cancel":
 		if p.ID != b.HostID {
 			return Error("Chỉ chủ phòng mới huỷ được.")
+		}
+		if b.Status != Lobby && (g.BetAmount() > 0 || b.Kind == "xiangqi") {
+			return Error("Ván đã bắt đầu, không thể huỷ. Bạn chỉ có thể xin đầu hàng hoặc đề nghị hoà.")
+		}
+		if cb, ok := g.r.(cancelBlocker); ok && b.Status == Playing {
+			if err := cb.blockCancelPlaying(); err != nil {
+				return err
+			}
 		}
 		b.logf("Chủ phòng đã huỷ ván.")
 		b.end("Ván đã bị huỷ.", nil)
@@ -277,6 +331,11 @@ func (g *Game) begin(now time.Time) error {
 	return nil
 }
 
+// lobbySetup: trò cho chủ phòng đổi tuỳ chọn khi còn ở phòng chờ.
+type lobbySetup interface {
+	setup(data json.RawMessage) error
+}
+
 // Tick xử lý hết giờ. Trả về true nếu ván thay đổi (cần lưu và phát lại).
 func (g *Game) Tick(now time.Time) bool {
 	b := g.r.base()
@@ -296,6 +355,79 @@ func (g *Game) Tick(now time.Time) bool {
 	return false
 }
 
+/* ---------- Trò dùng chip mua bằng xu (bầu cua) ---------- */
+
+// Stake: chip một người đang có trên bàn và nợ ngân hàng phát sinh trong ván.
+type Stake struct {
+	UserID, Chips, Loans int64
+}
+
+type staked interface {
+	isStaked() bool
+	stakeRequirement() (exact bool, amount int64)
+	buyIn(uid, amount int64) int64
+	stakeOf(uid int64) Stake
+	buyIns(uid int64) int64
+	removePlayer(uid int64)
+}
+
+// Staked: trò này cược bằng xu từ ví.
+func (g *Game) Staked() bool {
+	st, ok := g.r.(staked)
+	return ok && st.isStaked()
+}
+
+// StakeRequirement cho biết game cần trừ mức cược cố định (exact=true, amount>0)
+// hay mang toàn bộ số dư ví vào bàn (exact=false).
+func (g *Game) StakeRequirement() (exact bool, amount int64) {
+	if st, ok := g.r.(staked); ok && st.isStaked() {
+		return st.stakeRequirement()
+	}
+	return false, 0
+}
+
+// BuyIn cộng amount chip cho userID, trả số lần người đó đã mua chip ở ván này (1, 2, …).
+func (g *Game) BuyIn(userID, amount int64) int64 {
+	if st, ok := g.r.(staked); ok {
+		return st.buyIn(userID, amount)
+	}
+	return 0
+}
+
+func (g *Game) StakeOf(userID int64) Stake {
+	if st, ok := g.r.(staked); ok {
+		return st.stakeOf(userID)
+	}
+	return Stake{UserID: userID}
+}
+
+func (g *Game) BuyInCount(userID int64) int64 {
+	if st, ok := g.r.(staked); ok {
+		return st.buyIns(userID)
+	}
+	return 0
+}
+
+// Settle: chip và nợ của mọi người đang ở bàn (để trả về ví khi hết ván).
+func (g *Game) Settle() []Stake {
+	out := []Stake{}
+	for _, p := range g.r.base().Players {
+		out = append(out, g.StakeOf(p.ID))
+	}
+	return out
+}
+
+// Abort kết thúc ván ngay (vd. tin chứa ván bị xoá).
+func (g *Game) Abort(reason string) {
+	b := g.r.base()
+	if b.Status == Ended {
+		return
+	}
+	b.logf("%s", reason)
+	b.end(reason, nil)
+	g.touch()
+}
+
 // View: những gì viewer được thấy (viewer = 0: chỉ phần công khai).
 type View struct {
 	Kind       string     `json:"kind"`
@@ -312,6 +444,8 @@ type View struct {
 	Version    int        `json:"version"`
 	State      any        `json:"state,omitempty"`
 	Me         any        `json:"me,omitempty"`
+	// Voice: kênh thoại của ván, chỉ có trong bản riêng của người chơi.
+	Voice *Voice `json:"voice,omitempty"`
 }
 
 func (g *Game) View(viewer int64) View {
@@ -332,6 +466,7 @@ func (g *Game) View(viewer int64) View {
 	v.State, me = g.r.view(viewer)
 	if viewer != 0 && b.isPlayer(viewer) {
 		v.Me = me
+		v.Voice = g.voiceFor(viewer)
 	}
 	return v
 }

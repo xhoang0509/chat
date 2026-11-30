@@ -43,7 +43,13 @@ type wwOptions struct {
 	DaySeconds   int  `json:"day_seconds"`
 	NightSeconds int  `json:"night_seconds"`
 	HideRoles    bool `json:"hide_roles"` // không lộ vai người chết cho tới hết ván
+	// Cast: bộ vai chủ phòng tự chọn (số Sói, có/không các vai đặc biệt); còn lại là Dân làng.
+	// Rỗng = tự động theo số người (wwComposition).
+	Cast map[string]int `json:"cast,omitempty"`
 }
+
+// Vai chủ phòng chọn được và số tối đa mỗi vai.
+var castMax = map[string]int{roleWolf: 5, roleSeer: 1, roleGuard: 1, roleWitch: 1, roleHunter: 1}
 
 type seerCheck struct {
 	Round  int   `json:"round"`
@@ -75,7 +81,22 @@ type werewolf struct {
 	// Thợ săn đang chọn người bắn, và pha tiếp theo sau khi bắn (day | night).
 	Hunter      int64  `json:"hunter,omitempty"`
 	HunterAfter string `json:"hunter_after,omitempty"`
+
+	// Kênh chat riêng của bầy Sói: chỉ Sói đọc/viết, hết ván mới lộ cho mọi người.
+	WolfChat []wolfLine `json:"wolf_chat,omitempty"`
 }
+
+type wolfLine struct {
+	From int64     `json:"from"`
+	Text string    `json:"text"`
+	At   time.Time `json:"at"`
+}
+
+const (
+	wolfChatMax  = 200 // giữ chừng này dòng gần nhất
+	wolfLineMax  = 300 // ký tự mỗi dòng
+	wolfChatRate = 600 * time.Millisecond
+)
 
 func (w *werewolf) limits() (int, int) { return 4, 16 }
 func (w *werewolf) autoStart() bool    { return false }
@@ -90,6 +111,53 @@ func (w *werewolf) normalize() {
 	}
 	w.Opts.DaySeconds = min(max(w.Opts.DaySeconds, 30), 600)
 	w.Opts.NightSeconds = min(max(w.Opts.NightSeconds, 20), 180)
+	if len(w.Opts.Cast) > 0 {
+		cast := map[string]int{}
+		for role, most := range castMax {
+			if k := min(max(w.Opts.Cast[role], 0), most); k > 0 {
+				cast[role] = k
+			}
+		}
+		cast[roleWolf] = max(cast[roleWolf], 1)
+		w.Opts.Cast = cast
+	}
+}
+
+// castMin: số người ít nhất để chơi được bộ vai tự chọn (đủ chỗ cho mọi vai, Sói ít hơn phe còn lại).
+func castMin(cast map[string]int) int {
+	used := 0
+	for _, k := range cast {
+		used += k
+	}
+	return max(used, 2*cast[roleWolf]+1, 4)
+}
+
+// composition: bộ vai sẽ dùng cho n người (tự chọn hoặc tự động).
+func (w *werewolf) composition(n int) map[string]int {
+	if len(w.Opts.Cast) == 0 {
+		return wwComposition(n)
+	}
+	c := map[string]int{}
+	used := 0
+	for role, k := range w.Opts.Cast {
+		c[role] = k
+		used += k
+	}
+	if n > used {
+		c[roleVillager] = n - used
+	}
+	return c
+}
+
+// setup: chủ phòng đổi tuỳ chọn trong phòng chờ (gửi đủ bộ tuỳ chọn, thay hẳn bộ cũ).
+func (w *werewolf) setup(data json.RawMessage) error {
+	opts := wwOptions{}
+	if err := json.Unmarshal(data, &opts); err != nil {
+		return Error("Tuỳ chọn không hợp lệ.")
+	}
+	w.Opts = opts
+	w.normalize()
+	return nil
 }
 
 // composition: số người mỗi vai cho n người chơi.
@@ -127,9 +195,13 @@ func wwComposition(n int) map[string]int {
 
 func (w *werewolf) start(now time.Time) error {
 	n := len(w.Players)
+	if len(w.Opts.Cast) > 0 && n < castMin(w.Opts.Cast) {
+		return Error(fmt.Sprintf("Bộ vai này cần ít nhất %d người (Sói phải ít hơn phe Dân).", castMin(w.Opts.Cast)))
+	}
+	comp := w.composition(n)
 	var deck []string
 	for _, role := range []string{roleWolf, roleSeer, roleGuard, roleWitch, roleHunter, roleVillager} {
-		for range wwComposition(n)[role] {
+		for range comp[role] {
 			deck = append(deck, role)
 		}
 	}
@@ -139,7 +211,7 @@ func (w *werewolf) start(now time.Time) error {
 		w.Roles[p.ID] = deck[i]
 	}
 	w.Dead = map[int64]bool{}
-	w.logf("Ván bắt đầu với %d người: %s.", n, compositionText(wwComposition(n)))
+	w.logf("Ván bắt đầu với %d người: %s.", n, compositionText(comp))
 	w.startNight(now)
 	return nil
 }
@@ -382,6 +454,9 @@ func (w *werewolf) act(p int64, action string, data json.RawMessage, now time.Ti
 		w.resolveDay(now)
 		return nil
 	}
+	if action == "wolf_chat" {
+		return w.wolfChat(p, data, now)
+	}
 	if w.Dead[p] && action != "shoot" { // Thợ săn bắn sau khi đã chết
 		return Error("Bạn đã chết, chỉ được xem.")
 	}
@@ -485,6 +560,58 @@ func (w *werewolf) act(p int64, action string, data json.RawMessage, now time.Ti
 	return nil
 }
 
+func (w *werewolf) wolfChat(p int64, data json.RawMessage, now time.Time) error {
+	if w.Roles[p] != roleWolf {
+		return Error("Chỉ Sói mới vào được kênh này.")
+	}
+	if w.Dead[p] {
+		return Error("Bạn đã chết, chỉ được đọc.")
+	}
+	var d struct {
+		Text string `json:"text"`
+	}
+	if err := decode(data, &d); err != nil {
+		return err
+	}
+	text := strings.TrimSpace(d.Text)
+	if text == "" {
+		return Error("Tin nhắn trống.")
+	}
+	if r := []rune(text); len(r) > wolfLineMax {
+		text = string(r[:wolfLineMax])
+	}
+	for i := len(w.WolfChat) - 1; i >= 0; i-- {
+		if w.WolfChat[i].From == p {
+			if now.Sub(w.WolfChat[i].At) < wolfChatRate {
+				return Error("Nhắn chậm lại chút.")
+			}
+			break
+		}
+	}
+	w.WolfChat = append(w.WolfChat, wolfLine{From: p, Text: text, At: now})
+	if len(w.WolfChat) > wolfChatMax {
+		w.WolfChat = w.WolfChat[len(w.WolfChat)-wolfChatMax:]
+	}
+	return nil
+}
+
+// canHear: luật thoại. Người chết chỉ nói với người chết (vẫn nghe cả làng bàn ban ngày).
+// Ban đêm chỉ bầy Sói còn sống nghe nhau. Ban ngày ai còn sống cũng nói được với mọi người;
+// Thợ săn đang ngắm bắn được trăn trối với cả làng.
+func (w *werewolf) canHear(speaker, listener int64) bool {
+	if w.Phase == "hunter" && speaker == w.Hunter {
+		return true
+	}
+	if w.Dead[speaker] {
+		return w.Dead[listener]
+	}
+	switch w.Phase {
+	case "night", "witch":
+		return !w.Dead[listener] && w.Roles[speaker] == roleWolf && w.Roles[listener] == roleWolf
+	}
+	return true
+}
+
 // Thợ săn đang bắn thì đã được tính là chết; pha hunter vẫn cho người đó hành động.
 func (w *werewolf) aliveCount() int {
 	n := 0
@@ -519,8 +646,10 @@ type wwPublic struct {
 	Roles       map[int64]string `json:"roles"` // vai đã lộ
 	Votes       map[int64]int64  `json:"votes,omitempty"`
 	Composition map[string]int   `json:"composition"`
+	CastMin     int              `json:"cast_min,omitempty"` // bộ vai tự chọn: cần ít nhất chừng này người
 	Hunter      int64            `json:"hunter,omitempty"`
 	Opts        wwOptions        `json:"opts"`
+	WolfChat    []wolfLine       `json:"wolf_chat,omitempty"` // chỉ có khi hết ván
 }
 
 type wwMe struct {
@@ -535,6 +664,7 @@ type wwMe struct {
 	HealLeft   bool            `json:"heal_left,omitempty"`
 	PoisonLeft bool            `json:"poison_left,omitempty"`
 	Victim     int64           `json:"victim,omitempty"`
+	WolfChat   []wolfLine      `json:"wolf_chat,omitempty"`
 }
 
 func (w *werewolf) view(viewer int64) (any, any) {
@@ -545,8 +675,14 @@ func (w *werewolf) view(viewer int64) (any, any) {
 	n := len(w.Players)
 	if w.Status == Lobby {
 		n = max(n, 4)
+		if len(w.Opts.Cast) > 0 {
+			n = max(n, castMin(w.Opts.Cast))
+		}
 	}
-	pub.Composition = wwComposition(n)
+	pub.Composition = w.composition(n)
+	if len(w.Opts.Cast) > 0 {
+		pub.CastMin = castMin(w.Opts.Cast)
+	}
 	for _, p := range w.Players {
 		if w.Dead[p.ID] {
 			pub.Dead = append(pub.Dead, p.ID)
@@ -561,6 +697,7 @@ func (w *werewolf) view(viewer int64) (any, any) {
 			maps[id] = r
 		}
 		pub.Roles = maps
+		pub.WolfChat = w.WolfChat
 	}
 	if w.Phase == "day" {
 		pub.Votes = w.DayVotes
@@ -576,6 +713,7 @@ func (w *werewolf) view(viewer int64) (any, any) {
 	switch role {
 	case roleWolf:
 		me.Wolves = w.aliveOrDeadWith(roleWolf)
+		me.WolfChat = w.WolfChat
 		if w.Phase == "night" {
 			me.WolfVotes = w.WolfVotes
 			me.Target = w.WolfVotes[viewer]

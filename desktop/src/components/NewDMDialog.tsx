@@ -51,6 +51,7 @@ export function NewDMDialog({ onClose, onOpened }: { onClose: () => void; onOpen
       <input
         className="search"
         autoFocus
+        data-autofocus
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         placeholder="Tìm theo tên hoặc @username"

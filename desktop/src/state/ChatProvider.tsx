@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { CallController } from "../lib/calls";
+import { gameVoice } from "../lib/gamevoice";
 import { GroupCallController } from "../lib/groupcall";
 import { servedByServer } from "../lib/platform";
 
@@ -32,10 +33,11 @@ import { ChatSocket } from "../lib/socket";
 import { ServerUrlContext } from "../components/ui";
 import { displayName, newClientId } from "../lib/format";
 import { showNotification } from "../lib/notify";
-import { playMentionSound, playMessageSound } from "../lib/sound";
+import { playCoinSound, playMentionSound, playMessageSound, playThrowSound } from "../lib/sound";
 import { channelLabel, dmPeerId, isDM } from "../lib/channel";
 import { e2ee } from "../lib/e2ee";
 import { load, save } from "../lib/storage";
+import { farmEvents, farmMarketEvents, farmXmasEvents, farmXmasPokes } from "../lib/farm";
 import {
   type Action,
   type ChatState,
@@ -44,6 +46,7 @@ import {
   findMessage,
   initialState,
   reducer,
+  typingKey,
 } from "./chat";
 
 const TYPING_TTL_MS = 6_000;
@@ -115,10 +118,17 @@ type ChatContextValue = {
   openDM: (userId: number) => Promise<void>;
   retryMessage: (clientId: string) => void;
   discardMessage: (clientId: string) => void;
-  notifyTyping: (channelId: number) => void;
+  notifyTyping: (channelId: number, parentId?: number) => void;
+  spectateGame: (messageId: number) => void;
+  unspectateGame: (messageId: number) => void;
   loadOlder: (channelId: number) => Promise<void>;
   loadMembers: (channelId: number) => Promise<void>;
   loadLiveGames: (channelId: number) => Promise<void>;
+  loadWatchParty: (channelId: number) => Promise<void>;
+  joinWatchParty: (channelId: number) => void;
+  leaveWatchParty: (channelId: number) => void;
+  watchPartyEnded: (channelId: number, itemId: number) => void;
+  watchPartySyncDuration: (channelId: number, itemId: number, durationSec: number) => void;
   reconnectNow: () => void;
   onLogout: () => void;
 };
@@ -159,18 +169,24 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
   const socketRef = useRef<ChatSocket | null>(null);
   const [calls, setCalls] = useState<CallController | null>(null);
   const [groupCalls, setGroupCalls] = useState<GroupCallController | null>(null);
-  const lastTypingSent = useRef<Record<number, number>>({});
+  const lastTypingSent = useRef<Record<string | number, number>>({});
 
   const isViewing = useCallback((channelId: number) => {
     return stateRef.current.activeId === channelId && document.hasFocus() && !document.hidden;
   }, []);
 
-  const markActiveRead = useCallback(() => {
+  /**
+   * Đánh dấu đã đọc kênh đang mở tới tin mới nhất. latestId: tin mới nhất vừa tải về. Ngay sau
+   * dispatch "messages.loaded", stateRef vẫn là trạng thái cũ (chưa vẽ lại) nên danh sách còn rỗng:
+   * không truyền latestId thì không gửi "đã đọc" lên máy chủ, chỉ xoá số chưa đọc trên máy mình, và
+   * tải lại trang là kênh hiện chưa đọc lại.
+   */
+  const markActiveRead = useCallback((latestId?: number) => {
     const s = stateRef.current;
     if (s.activeId === null) return;
     const items = channelMessages(s, s.activeId).items;
-    const last = items[items.length - 1];
-    if (last) socketRef.current?.markRead(s.activeId, last.id);
+    const last = Math.max(latestId ?? 0, items[items.length - 1]?.id ?? 0);
+    if (last > 0) socketRef.current?.markRead(s.activeId, last);
     dispatch({ type: "channel.read", channelId: s.activeId });
   }, []);
 
@@ -180,7 +196,7 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
         const res = await api.messages(channelId);
         dispatch({ type: "messages.loaded", channelId, messages: res.messages, hasMore: res.has_more, older: false });
         if (res.reads) dispatch({ type: "reads.set", channelId, reads: res.reads });
-        if (isViewing(channelId)) markActiveRead();
+        if (isViewing(channelId)) markActiveRead(res.messages.reduce((mx, m) => Math.max(mx, m.id), 0));
       } catch (err) {
         console.error("tải tin nhắn:", err);
       }
@@ -414,19 +430,31 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
       },
     );
     setGroupCalls(groups);
+    gameVoice.configure(api, (req) => sock.sendGroup(req), groups);
 
     const offs = [
       sock.onStatus((status) => {
         dispatch({ type: "status", status });
         if (status !== "open") {
           calls.onDisconnected();
+          gameVoice.onDisconnected();
           groups.onDisconnected();
         }
         if (status === "unauthorized") onUnauthorized();
       }),
 
       sock.on("ready", (ev) => {
-        dispatch({ type: "ready", me: ev.user, online: ev.online_user_ids, ai: ev.ai ?? null });
+        dispatch({
+          type: "ready",
+          me: ev.user,
+          online: ev.online_user_ids,
+          ai: ev.ai ?? null,
+          watchParties: ev.watch_parties,
+        });
+        api
+          .getWallet()
+          .then((w) => dispatch({ type: "wallet.set", balance: w.balance, debt: w.debt }))
+          .catch(() => {});
         stationStore.resubscribe();
         groups.setRooms(ev.group_calls ?? []);
         // bản web đang chạy cũ hơn bản máy chủ phục vụ: nhắc tải lại (app desktop có bản riêng)
@@ -458,6 +486,16 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
         }
         notifyIfMentioned(ev.message, viewing);
         playSoundForMessage(ev.message);
+        const e = ev.message.embed;
+        if (e?.type === "throw") {
+          // người bị ném: hiệu ứng toàn màn hình; người khác (kể cả người ném): bay vào dòng trong chat
+          if (e.target_id === stateRef.current.me.id) dispatch({ type: "hit", item: e.id, fromId: ev.message.user_id });
+          else {
+            dispatch({ type: "throw.fresh", messageId: ev.message.id });
+            // người ném nghe tiếng trúng, nhỏ hơn, lúc món đồ chạm dòng chat
+            if (ev.message.user_id === stateRef.current.me.id) playThrowSound(e.id, 0.6, 0.5);
+          }
+        }
       }),
 
       sock.on("message.updated", (ev) => {
@@ -468,12 +506,22 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
       }),
       sock.on("key.updated", (ev) => e2ee.onKeyUpdated(ev.user_id, ev.public_key)),
       sock.on("poll.updated", (ev) => dispatch({ type: "poll.set", messageId: ev.message_id, poll: ev.poll })),
+      sock.on("game.spectators", (ev) => {
+        dispatch({
+          type: "game.spectators",
+          channelId: ev.channel_id,
+          messageId: ev.message_id,
+          count: ev.count,
+          spectators: ev.spectators,
+        });
+      }),
       sock.on("game.map", (ev) => stationStore.onMap(ev.message_id, ev.map)),
       sock.on("game.frame", (ev) => stationStore.onFrame(ev.message_id, ev.frame)),
       sock.on("game.updated", (ev) => {
         const s = stateRef.current;
         const prev = findMessage(s, ev.message_id)?.game;
         dispatch({ type: "game.set", messageId: ev.message_id, game: ev.game });
+        gameVoice.onGame(ev.message_id, ev.game);
 
         if (ev.game.status === "ended") {
           dispatch({ type: "liveGames.remove", channelId: ev.channel_id, messageId: ev.message_id });
@@ -521,6 +569,10 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
       sock.on("groupcall.welcome", (ev) => void groups.onEvent(ev)),
       sock.on("groupcall.signal", (ev) => void groups.onEvent(ev)),
       sock.on("groupcall.error", (ev) => void groups.onEvent(ev)),
+      sock.on("gamevoice.state", (ev) => void gameVoice.onEvent(ev)),
+      sock.on("gamevoice.welcome", (ev) => void gameVoice.onEvent(ev)),
+      sock.on("gamevoice.signal", (ev) => void gameVoice.onEvent(ev)),
+      sock.on("gamevoice.error", (ev) => void gameVoice.onEvent(ev)),
       sock.on("call.incoming", (ev) => void calls.onEvent(ev)),
       sock.on("call.accepted", (ev) => void calls.onEvent(ev)),
       sock.on("call.signal", (ev) => void calls.onEvent(ev)),
@@ -549,7 +601,13 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
       sock.onSendFailed((clientId, reason) => dispatch({ type: "pending.failed", clientId, error: reason })),
 
       sock.on("typing", (ev) =>
-        dispatch({ type: "typing", channelId: ev.channel_id, userId: ev.user_id, until: Date.now() + TYPING_TTL_MS }),
+        dispatch({
+          type: "typing",
+          channelId: ev.channel_id,
+          parentId: ev.parent_id,
+          userId: ev.user_id,
+          until: Date.now() + TYPING_TTL_MS,
+        }),
       ),
       sock.on("presence", (ev) => dispatch({ type: "presence", userId: ev.user_id, online: ev.online })),
       sock.on("user.updated", (ev) => {
@@ -558,10 +616,33 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
 
       sock.on("channel.joined", (ev) => dispatch({ type: "channel.upsert", channel: ev.channel })),
       sock.on("channel.updated", (ev) => dispatch({ type: "channel.upsert", channel: ev.channel, keepUnread: true })),
-      sock.on("channel.left", (ev) => dispatch({ type: "channel.removed", channelId: ev.channel_id })),
+      sock.on("channel.left", (ev) => dispatch({ type: "channel.removed", channelId: ev.channel_id, kicked: ev.kicked })),
       sock.on("channel.deleted", (ev) => dispatch({ type: "channel.removed", channelId: ev.channel_id })),
       sock.on("member.joined", (ev) => dispatch({ type: "member.joined", channelId: ev.channel_id, user: ev.user })),
       sock.on("member.left", (ev) => dispatch({ type: "member.left", channelId: ev.channel_id, userId: ev.user_id })),
+      sock.on("wallet.updated", (ev) => {
+        const prevBal = stateRef.current.wallet?.balance;
+        dispatch({ type: "wallet.set", balance: ev.balance, debt: ev.debt });
+        if (prevBal !== undefined && ev.balance > prevBal) {
+          playCoinSound();
+        }
+      }),
+      sock.on("watchparty.state", (ev) => dispatch({ type: "watchParty.set", state: ev.state })),
+      sock.on("watchparty.error", (ev) => dispatch({ type: "notice", text: ev.message })),
+      sock.on("farm.updated", (ev) => farmEvents.emit(ev.log)),
+      sock.on("farm.market", () => farmMarketEvents.emit()),
+      sock.on("farm.xmas", (ev) => {
+        // tin Noel chung hiện ở khung XmasNotice (nổi trên cả chat lẫn nông trại); except: người đã có tin riêng
+        if (ev.text && !ev.except?.includes(me.id)) farmXmasPokes.emit({ kind: "news", text: ev.text, id: ev.id });
+        farmXmasEvents.emit();
+      }),
+      sock.on("farm.xmas_me", (ev) => {
+        farmXmasPokes.emit({ kind: ev.kind, text: ev.text, from_id: ev.from_id, id: ev.id });
+        farmXmasEvents.emit();
+      }),
+      sock.on("nickname.updated", (ev) =>
+        dispatch({ type: "nickname.set", channelId: ev.channel_id, userId: ev.user_id, nickname: ev.nickname }),
+      ),
       sock.on("reaction.updated", (ev) =>
         dispatch({ type: "reactions.set", messageId: ev.message_id, reactions: ev.reactions }),
       ),
@@ -579,6 +660,7 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
     return () => {
       offs.forEach((off) => off());
       calls.hangup();
+      gameVoice.leave();
       groups.leave();
       setCalls(null);
       setGroupCalls(null);
@@ -650,7 +732,7 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
         };
         dispatch({ type: "pending.add", pending: p });
         void deliver(p);
-        lastTypingSent.current[channelId] = 0;
+        lastTypingSent.current[typingKey(channelId, parentId)] = 0;
       },
 
       sendEmbed: (channelId, embed, parentId, extra) => {
@@ -773,11 +855,20 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
         dispatch({ type: "pending.remove", clientId });
       },
 
-      notifyTyping: (channelId) => {
+      notifyTyping: (channelId, parentId) => {
+        const key = typingKey(channelId, parentId);
         const now = Date.now();
-        if (now - (lastTypingSent.current[channelId] ?? 0) < TYPING_THROTTLE_MS) return;
-        lastTypingSent.current[channelId] = now;
-        socketRef.current?.sendTyping(channelId);
+        if (now - (lastTypingSent.current[key] ?? 0) < TYPING_THROTTLE_MS) return;
+        lastTypingSent.current[key] = now;
+        socketRef.current?.sendTyping(channelId, parentId);
+      },
+
+      spectateGame: (messageId) => {
+        socketRef.current?.spectateGame(messageId);
+      },
+
+      unspectateGame: (messageId) => {
+        socketRef.current?.unspectateGame(messageId);
       },
 
       loadOlder,
@@ -881,6 +972,21 @@ export function ChatProvider({ api, serverUrl, token, me, onLogout, onUnauthoriz
       },
 
       loadLiveGames,
+
+      loadWatchParty: async (channelId) => {
+        try {
+          const st = await api.getWatchParty(channelId);
+          dispatch({ type: "watchParty.set", state: st });
+        } catch {
+          // ignore
+        }
+      },
+
+      joinWatchParty: (channelId) => socketRef.current?.joinWatchParty(channelId),
+      leaveWatchParty: (channelId) => socketRef.current?.leaveWatchParty(channelId),
+      watchPartyEnded: (channelId, itemId) => socketRef.current?.watchPartyEnded(channelId, itemId),
+      watchPartySyncDuration: (channelId, itemId, durationSec) =>
+        socketRef.current?.watchPartySyncDuration(channelId, itemId, durationSec),
 
       reconnectNow: () => socketRef.current?.reconnectNow(),
     }),

@@ -154,6 +154,7 @@ export function AIImageDialog({
                 : "Ví dụ: chú chó corgi đội mũ bảo hiểm chạy xe máy trên phố Sài Gòn, tranh vẽ tay"
             }
             autoFocus
+            data-autofocus
           />
           <small>
             Viết tiếng Việt thoải mái, AI tự dịch sang mô tả cho máy vẽ. Càng cụ thể (vật, bối cảnh, phong cách) ảnh

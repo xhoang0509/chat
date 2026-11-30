@@ -1,5 +1,7 @@
 // REST client cho server go-chat. Kiểu dữ liệu khớp với package model bên Go.
 
+import { deviceId } from "./device";
+
 export type User = {
   id: number;
   username: string;
@@ -50,7 +52,7 @@ export type Attachment = {
 
 /** Sticker (bộ có sẵn trong app) hoặc GIF (GIPHY) gửi thay cho nội dung chữ. */
 export type Embed = {
-  type: "sticker" | "gif" | "call" | "game" | "share";
+  type: "sticker" | "gif" | "call" | "game" | "share" | "throw" | "nickname";
   id: string;
   url?: string;
   preview?: string;
@@ -67,6 +69,8 @@ export type Embed = {
   video?: boolean;
   duration?: number;
   participants?: number;
+  /** Trêu nhau (type "throw" / "nickname"): người bị nhắm tới; tên chụp lại ở author. */
+  target_id?: number;
 };
 
 /** GET /api/messages/{id}/link: người xem có tới được tin không (member) và tin đầy đủ nếu có. */
@@ -76,7 +80,51 @@ export type MessageLinkInfo = {
   message?: Message;
 };
 
-export type GameKind = "station" | "werewolf" | "spy" | "caro" | "rps" | "chess" | "xiangqi";
+export type GameKind = "station" | "werewolf" | "spy" | "caro" | "rps" | "chess" | "xiangqi" | "baucua" | "poker";
+
+export type Wallet = {
+  balance: number;
+  debt: number;
+  can_claim: boolean;
+  can_loan: boolean;
+  in_tables: number;
+  /** Số ngày điểm danh liên tục (0: đã đứt chuỗi). */
+  streak?: number;
+  /** Lúc vay lại được (đang trong 3 ngày chờ), null nếu không phải chờ. */
+  loan_available_at?: string | null;
+};
+export type WalletTransaction = {
+  id: number;
+  user_id: number;
+  kind: string;
+  amount: number;
+  debt_delta: number;
+  game_id?: number;
+  seq: number;
+  peer_user?: PublicUser;
+  note: string;
+  created_at: string;
+};
+export type BoardEntry = { user: PublicUser; balance: number; debt: number };
+export type WalletBoard = { rich: BoardEntry[]; debtors: BoardEntry[] };
+
+/** Nông trại: xem specs/FARM_SPEC.md. */
+export type { FarmView, Neighbor, LeaderRow } from "./farm";
+
+/** Bot tích hợp của kênh. outgoing_url / signing_secret chỉ chủ kênh thấy. */
+export type Integration = {
+  id: number;
+  channel_id: number;
+  bot_user_id: number;
+  bot_username: string;
+  bot_name: string;
+  outgoing_url: string;
+  signing_secret: string;
+  created_by: number | null;
+  created_at: string;
+  /** Chỉ có lúc vừa tạo / đổi mã: "/api/hooks/<mã>" (mã không xem lại được). */
+  hook_path?: string;
+};
 export type GamePlayer = { id: number; name: string };
 
 export type GameMemberStats = {
@@ -84,11 +132,18 @@ export type GameMemberStats = {
   username: string;
   display_name: string;
   avatar: string | null;
+  rating?: number;
+  peak_rating?: number;
+  rank_tier?: string;
+  tier_badge?: string;
   wins: number;
   losses: number;
   draws: number;
   total_games: number;
   win_rate: number;
+  current_streak?: number;
+  best_streak?: number;
+  net_profit?: number;
 };
 
 export type GameLeaderboard = {
@@ -97,6 +152,44 @@ export type GameLeaderboard = {
   top_losses: GameMemberStats[];
   members: GameMemberStats[];
   total_ended: number;
+};
+
+export type SpectatorInfo = {
+  user_id: number;
+  username: string;
+  display_name: string;
+  avatar?: string | null;
+};
+
+export type WatchPartyItem = {
+  id: number;
+  channel_id: number;
+  video_id: string;
+  url: string;
+  title: string;
+  author: string;
+  thumbnail_url: string;
+  duration_sec: number;
+  position: number;
+  status: "playing" | "queued" | "played";
+  added_by: PublicUser;
+  created_at: string;
+};
+
+export type WatchPartyState = {
+  channel_id: number;
+  current_item?: WatchPartyItem;
+  queue: WatchPartyItem[];
+  history: WatchPartyItem[];
+  is_playing: boolean;
+  anchor_pos_sec: number;
+  anchor_updated_ms: number;
+  server_now_ms: number;
+  loop_mode: "off" | "queue" | "single";
+  listeners: PublicUser[];
+  listener_count: number;
+  joined: boolean;
+  version: number;
 };
 
 export type LiveGameItem = {
@@ -112,6 +205,7 @@ export type LiveGameItem = {
   is_my_turn: boolean;
   reply_count: number;
   viewer_count: number;
+  spectators?: SpectatorInfo[];
   game: GameView;
 };
 
@@ -131,6 +225,8 @@ export type GameView<S = Record<string, unknown>, M = Record<string, unknown>> =
   version: number;
   state?: S;
   me?: M;
+  /** Thoại trong ván (chỉ trong bản riêng của người chơi): ai nghe được mình, mình nghe được ai. */
+  voice?: { talk: number[]; hear: number[] };
 };
 
 export type PollOption = { id: number; text: string; votes: number; voter_ids?: number[] };
@@ -250,7 +346,21 @@ export type ReadState = { user_id: number; message_id: number; user?: PublicUser
 
 /** Giới hạn khớp với server (controller/files.go). */
 export const MAX_FILE_SIZE = 20 * 1024 * 1024;
+/** Video / âm thanh được gửi lớn hơn (vừa giới hạn 100 MB mỗi request của Cloudflare Tunnel). */
+export const MAX_MEDIA_SIZE = 95 * 1024 * 1024;
 export const MAX_FILES = 10;
+
+const MEDIA_EXT = /\.(mp4|m4v|mov|webm|mkv|avi|3gp|mp3|m4a|aac|wav|ogg|oga|opus|flac)$/i;
+
+/** File là video / âm thanh (theo loại trình duyệt báo, hoặc theo đuôi khi trình duyệt không biết). */
+export function isMediaFile(f: File): boolean {
+  return /^(video|audio)\//.test(f.type) || MEDIA_EXT.test(f.name);
+}
+
+/** Dung lượng tối đa được gửi cho file này. */
+export function maxSizeFor(f: File): number {
+  return isMediaFile(f) ? MAX_MEDIA_SIZE : MAX_FILE_SIZE;
+}
 
 /** Lấy mã mời từ link (".../invite/<mã>") hoặc từ chính mã người dùng dán vào. */
 export function parseInviteCode(input: string): string | null {
@@ -312,6 +422,7 @@ export function createApi({ serverUrl, token, onUnauthorized }: Options) {
         headers: {
           ...(body !== undefined && !form ? { "Content-Type": "application/json" } : {}),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          "X-Device-ID": deviceId(),
         },
         body: body === undefined ? undefined : form ? body : JSON.stringify(body),
       });
@@ -345,6 +456,10 @@ export function createApi({ serverUrl, token, onUnauthorized }: Options) {
     me: () => request<User>("GET", "/api/me"),
     updateMe: (b: { display_name?: string; avatar?: string; status_text?: string }) =>
       request<User>("PATCH", "/api/me", b),
+    /** Cấu hình giao diện riêng (xem lib/prefs.ts). */
+    getPrefs: () => request<{ thread_width?: number }>("GET", "/api/me/prefs"),
+    updatePrefs: (patch: Record<string, number | null>) =>
+      request<{ thread_width?: number }>("PATCH", "/api/me/prefs", patch),
     /** Tải ảnh đại diện lên (server lưu và đặt luôn làm ảnh đại diện). */
     uploadAvatar: (file: File) => {
       const fd = new FormData();
@@ -387,6 +502,27 @@ export function createApi({ serverUrl, token, onUnauthorized }: Options) {
     createGame: (channelId: number, b: { kind: GameKind; options?: Record<string, unknown>; client_id: string }) =>
       request<Message>("POST", `/api/channels/${channelId}/games`, b),
     liveGames: (channelId: number) => request<LiveGameItem[]>("GET", `/api/channels/${channelId}/live-games`),
+    getWatchParty: (channelId: number) => request<WatchPartyState>("GET", `/api/channels/${channelId}/watch-party`),
+    addWatchPartyItem: (channelId: number, b: { url: string; title?: string; announce_in_chat?: boolean }) =>
+      request<{ item: WatchPartyItem; state: WatchPartyState }>("POST", `/api/channels/${channelId}/watch-party/items`, b),
+    updateWatchPartyItem: (
+      channelId: number,
+      itemId: number,
+      b: { title?: string; url?: string; duration_sec?: number },
+    ) => request<WatchPartyState>("PATCH", `/api/channels/${channelId}/watch-party/items/${itemId}`, b),
+    deleteWatchPartyItem: (channelId: number, itemId: number) =>
+      request<WatchPartyState>("DELETE", `/api/channels/${channelId}/watch-party/items/${itemId}`),
+    reorderWatchPartyQueue: (channelId: number, item_ids: number[]) =>
+      request<WatchPartyState>("PUT", `/api/channels/${channelId}/watch-party/queue/reorder`, { item_ids }),
+    clearWatchPartyQueue: (channelId: number, include_current = false) =>
+      request<WatchPartyState>(
+        "DELETE",
+        `/api/channels/${channelId}/watch-party/queue${include_current ? "?include_current=1" : ""}`,
+      ),
+    controlWatchParty: (
+      channelId: number,
+      b: { action: "play" | "pause" | "seek" | "next" | "prev" | "loop"; position_sec?: number; loop_mode?: string },
+    ) => request<WatchPartyState>("POST", `/api/channels/${channelId}/watch-party/control`, b),
     gameLeaderboard: (kind?: string) =>
       request<GameLeaderboard>("GET", `/api/games/leaderboard${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`),
     gameAction: (messageId: number, action: string, data?: unknown) =>
@@ -443,6 +579,140 @@ export function createApi({ serverUrl, token, onUnauthorized }: Options) {
     },
     messageLink: (id: number) => request<MessageLinkInfo>("GET", `/api/messages/${id}/link`),
     deleteChannel: (id: number) => request<void>("DELETE", `/api/channels/${id}`),
+    throwItem: (channelId: number, userId: number, item: string) =>
+      request<Message>("POST", `/api/channels/${channelId}/throw`, { user_id: userId, item }),
+    nicknames: (channelId: number) => request<Record<string, string>>("GET", `/api/channels/${channelId}/nicknames`),
+    setNickname: (channelId: number, userId: number, nickname: string) =>
+      request<void>("PUT", `/api/channels/${channelId}/nicknames/${userId}`, { nickname }),
+    getFarm: () => request<import("./farm").FarmView>("GET", "/api/farm"),
+    visitFarm: (userId: number) => request<import("./farm").FarmView>("GET", `/api/farm/users/${userId}`),
+    farmNeighbors: () => request<import("./farm").Neighbor[]>("GET", "/api/farm/neighbors"),
+    farmLeaderboard: () => request<import("./farm").LeaderRow[]>("GET", "/api/farm/leaderboard"),
+    farmPlant: (plot: number, crop: string) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/plant", { plot, crop }),
+    farmPlantAll: (crop: string) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/plant", { all: true, crop }),
+    farmAuto: (opts: Omit<import("./farmAuto").FarmAutoSettings, "on">) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/auto", opts),
+    /** lưu cài đặt; on: máy chủ tự làm mỗi phút kể cả khi offline */
+    farmAutoSave: (s: import("./farmAuto").FarmAutoSettings) => request<void>("PUT", "/api/farm/auto", s),
+    farmHarvest: (plot: number | "all") =>
+      request<import("./farm").FarmView>("POST", "/api/farm/harvest", plot === "all" ? { all: true } : { plot }),
+    farmClear: (plot: number) => request<import("./farm").FarmView>("POST", "/api/farm/clear", { plot }),
+    farmWater: (userId: number, plot: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/water", { user_id: userId, plot }),
+    farmWaterAll: () => request<import("./farm").FarmView>("POST", "/api/farm/water", { all: true }),
+    farmBugAll: () => request<import("./farm").FarmView>("POST", "/api/farm/bug", { all: true }),
+    farmBug: (userId: number, plot: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/bug", { user_id: userId, plot }),
+    farmSteal: (userId: number, plot: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/steal", { user_id: userId, plot }),
+    farmBuyPlot: () => request<import("./farm").FarmView>("POST", "/api/farm/buy-plot"),
+    farmBuyDog: () => request<import("./farm").FarmView>("POST", "/api/farm/buy-dog"),
+    farmClaim: (questId: string) => request<import("./farm").FarmView>("POST", `/api/farm/quests/${questId}/claim`),
+    farmSell: (item: string | "all", qty = 1) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/sell", item === "all" ? { all: true } : { item, qty }),
+    farmBuyItem: (item: string, qty: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/buy", { item, qty }),
+    farmExpand: () => request<import("./farm").FarmView>("POST", "/api/farm/expand"),
+    farmUpgradeStorage: () => request<import("./farm").FarmView>("POST", "/api/farm/storage/upgrade"),
+    farmBuild: (id: string, spot?: import("./farm").Spot) =>
+      request<import("./farm").FarmView>("POST", `/api/farm/buildings/${id}`, spot),
+    farmMoveBuilding: (id: string, spot: import("./farm").Spot) =>
+      request<import("./farm").FarmView>("POST", `/api/farm/buildings/${id}/move`, spot),
+    farmUpgradeBuilding: (id: string) => request<import("./farm").FarmView>("POST", `/api/farm/buildings/${id}/upgrade`),
+    farmBuyAnimal: (kind: string) => request<import("./farm").FarmView>("POST", "/api/farm/animals", { kind }),
+    farmFeed: (id: number | "all") =>
+      request<import("./farm").FarmView>("POST", "/api/farm/animals/feed", id === "all" ? { all: true } : { id }),
+    farmCollect: (id: number | "all") =>
+      request<import("./farm").FarmView>("POST", "/api/farm/animals/collect", id === "all" ? { all: true } : { id }),
+    farmPlantTree: (spot: number, tree: string) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/orchard/plant", { spot, tree }),
+    farmHarvestTree: (spot: number | "all") =>
+      request<import("./farm").FarmView>("POST", "/api/farm/orchard/harvest", spot === "all" ? { all: true } : { spot }),
+    farmRemoveTree: (spot: number) => request<import("./farm").FarmView>("DELETE", `/api/farm/orchard/${spot}`),
+    farmTend: (building: "coop" | "pasture") =>
+      request<import("./farm").FarmView>("POST", `/api/farm/buildings/${building}/tend`),
+    farmPropose: (userId: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/couple/propose", { user_id: userId }),
+    farmCancelPropose: () => request<import("./farm").FarmView>("DELETE", "/api/farm/couple/propose"),
+    farmCoupleRespond: (userId: number, accept: boolean) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/couple/respond", { user_id: userId, accept }),
+    farmBreakUp: () => request<import("./farm").FarmView>("DELETE", "/api/farm/couple"),
+    farmGift: (item: string, qty: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/couple/gift", { item, qty }),
+    farmMarketList: (item: string, qty: number, price: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/market", { item, qty, price }),
+    farmMarketBuy: (id: number) => request<import("./farm").FarmView>("POST", `/api/farm/market/${id}/buy`),
+    farmMarketCancel: (id: number) => request<import("./farm").FarmView>("DELETE", `/api/farm/market/${id}`),
+    farmXmasDeliver: (slot: number) =>
+      request<import("./farm").FarmView>("POST", `/api/farm/xmas/orders/${slot}/deliver`),
+    farmXmasBuy: (id: string) => request<import("./farm").FarmView>("POST", `/api/farm/xmas/shop/${id}`),
+    farmXmasSock: (userId: number, item: string, qty: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/xmas/sock", { user_id: userId, item, qty }),
+    farmXmasOpenSocks: () => request<import("./farm").FarmView>("POST", "/api/farm/xmas/socks/open"),
+    farmXmasSnowball: (userId: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/xmas/snowball", { user_id: userId }),
+    farmXmasClaimDrop: (id: number) => request<import("./farm").FarmView>("POST", `/api/farm/xmas/drops/${id}/claim`),
+    farmXmasBox: () => request<import("./farm").FarmView>("POST", "/api/farm/xmas/box"),
+    farmXmasTree: (item: string, qty: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/xmas/tree", { item, qty }),
+    farmXmasTreeClaim: (goal: number) =>
+      request<import("./farm").FarmView>("POST", `/api/farm/xmas/tree/${goal}/claim`),
+    farmXmasSantaJoin: () => request<import("./farm").FarmView>("POST", "/api/farm/xmas/santa/join"),
+    farmXmasSantaSend: (item: string, qty: number) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/xmas/santa/send", { item, qty }),
+    farmXmasSantaOpen: () => request<import("./farm").FarmView>("POST", "/api/farm/xmas/santa/open"),
+    farmXmasMilestone: (n: number) => request<import("./farm").FarmView>("POST", `/api/farm/xmas/milestones/${n}/claim`),
+    farmXmasEveGift: () => request<import("./farm").FarmView>("POST", "/api/farm/xmas/eve-gift"),
+    farmXmasInbox: (since: number) =>
+      request<{ items: { id: number; at: string; kind: string; text: string; from_id?: number }[]; last: number }>(
+        "GET",
+        `/api/farm/xmas/inbox?since=${since}`,
+      ),
+    farmXmasDailyGift: () => request<import("./farm").FarmView>("POST", "/api/farm/xmas/daily-gift"),
+    farmXmasTop: () => request<import("./farm").XmasTopRow[]>("GET", "/api/farm/xmas/top"),
+    farmCraft: (recipe: string) => request<import("./farm").FarmView>("POST", "/api/farm/craft", { recipe }),
+    farmCraftFill: (recipe: string) =>
+      request<import("./farm").FarmView>("POST", "/api/farm/craft", { recipe, fill: true }),
+    /** Lấy món xong ở một lò (building mặc định: xưởng) hoặc "all" (building bỏ trống: mọi công trình). */
+    farmCraftCollect: (slot: number | "all", building?: "kitchen" | "juicer") =>
+      request<import("./farm").FarmView>(
+        "POST",
+        "/api/farm/craft/collect",
+        slot === "all" ? { all: true, ...(building ? { building } : {}) } : { slot, ...(building ? { building } : {}) },
+      ),
+    farmDeliver: (orderId: number) => request<import("./farm").FarmView>("POST", `/api/farm/orders/${orderId}/deliver`),
+    farmDiscard: (orderId: number) => request<import("./farm").FarmView>("DELETE", `/api/farm/orders/${orderId}`),
+    listIntegrations: (channelId: number) => request<Integration[]>("GET", `/api/channels/${channelId}/integrations`),
+    createIntegration: (channelId: number, name: string, outgoingUrl: string) =>
+      request<Integration>("POST", `/api/channels/${channelId}/integrations`, { name, outgoing_url: outgoingUrl }),
+    updateIntegration: (channelId: number, id: number, outgoingUrl: string) =>
+      request<Integration>("PATCH", `/api/channels/${channelId}/integrations/${id}`, { outgoing_url: outgoingUrl }),
+    rotateIntegrationToken: (channelId: number, id: number) =>
+      request<Integration>("POST", `/api/channels/${channelId}/integrations/${id}/token`),
+    deleteIntegration: (channelId: number, id: number) =>
+      request<void>("DELETE", `/api/channels/${channelId}/integrations/${id}`),
+    getWallet: () => request<Wallet>("GET", "/api/wallet"),
+    claimDaily: () => request<Wallet>("POST", "/api/wallet/claim"),
+    takeLoan: () => request<Wallet>("POST", "/api/wallet/loan"),
+    repayDebt: () => request<Wallet>("POST", "/api/wallet/repay"),
+    walletBoard: (channelId: number) => request<WalletBoard>("GET", `/api/channels/${channelId}/wallet-board`),
+    walletTransactions: (opts?: { limit?: number; before_id?: number; kind?: string }) => {
+      const qs = new URLSearchParams();
+      if (opts?.limit) qs.set("limit", String(opts.limit));
+      if (opts?.before_id) qs.set("before_id", String(opts.before_id));
+      if (opts?.kind && opts.kind !== "all") qs.set("kind", opts.kind);
+      const q = qs.toString();
+      return request<{ items: WalletTransaction[]; has_more: boolean }>(
+        "GET",
+        `/api/wallet/transactions${q ? `?${q}` : ""}`,
+      );
+    },
+    walletTransfer: (b: { to_user_id: number; amount: number; note?: string }) =>
+      request<{ wallet: Wallet; transaction: WalletTransaction }>("POST", "/api/wallet/transfer", b),
+    kickMember: (channelId: number, userId: number) =>
+      request<void>("DELETE", `/api/channels/${channelId}/members/${userId}`),
     joinChannel: (id: number) => request<Channel>("POST", `/api/channels/${id}/join`),
     leaveChannel: (id: number) => request<void>("POST", `/api/channels/${id}/leave`),
     members: (id: number) => request<PublicUser[]>("GET", `/api/channels/${id}/members`),
@@ -477,6 +747,7 @@ export function createApi({ serverUrl, token, onUnauthorized }: Options) {
         const xhr = new XMLHttpRequest();
         xhr.open("POST", `${serverUrl}/api/channels/${channelId}/messages`);
         if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+        xhr.setRequestHeader("X-Device-ID", deviceId());
         xhr.upload.onprogress = (e) => {
           if (e.lengthComputable) onProgress?.(e.loaded / e.total);
         };
@@ -490,7 +761,13 @@ export function createApi({ serverUrl, token, onUnauthorized }: Options) {
           if (xhr.status >= 200 && xhr.status < 300) return resolve(data as Message);
           if (xhr.status === 401 && token) onUnauthorized?.();
           const serverMsg = (data as { error?: unknown } | null)?.error;
-          reject(new ApiError(xhr.status, typeof serverMsg === "string" ? serverMsg : `Server trả lỗi ${xhr.status}.`));
+          if (typeof serverMsg === "string") return reject(new ApiError(xhr.status, serverMsg));
+          // 413 không phải JSON: bị proxy (Cloudflare Tunnel, tối đa 100 MB mỗi lần gửi) chặn trước khi tới server
+          const fallback =
+            xhr.status === 413
+              ? "Tổng dung lượng file trong một tin quá lớn (tối đa khoảng 100 MB), hãy gửi bớt từng file."
+              : `Server trả lỗi ${xhr.status}.`;
+          reject(new ApiError(xhr.status, fallback));
         };
         xhr.onerror = () => reject(new ApiError(0, "Mất kết nối khi đang tải file lên."));
         xhr.send(form);

@@ -261,6 +261,7 @@ export function CreatePollDialog({ channelId, onClose }: { channelId: number; on
             placeholder="Ví dụ: Trưa nay ăn gì?"
             maxLength={300}
             autoFocus
+            data-autofocus
           />
         </label>
         <fieldset className="field poll-edit-options">

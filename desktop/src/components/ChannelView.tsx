@@ -2,7 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type D
 import type { Attachment, Channel, Message } from "../lib/api";
 import { channelMessages, type PendingMessage } from "../state/chat";
 import { useChat } from "../state/ChatProvider";
-import { dayKey, displayName, formatDay, formatFull, formatTime } from "../lib/format";
+import { dayKey, displayName, formatDay, formatFull, formatTime, shownName } from "../lib/format";
 import { Composer, type ComposerHandle } from "./Composer";
 import { Attachments, ImageViewer, LocalFiles, MessageText } from "./MessageParts";
 import { Avatar, Icon } from "./ui";
@@ -27,14 +27,17 @@ import { AIText, isAIUser } from "./AI";
 import { CallButtons } from "./CallOverlay";
 import { GroupCallBanner, GroupCallButtons } from "./GroupCall";
 import { LiveGamesBar } from "./LiveGamesBar";
+import { WatchPartyBanner, WatchPartyPanel } from "./WatchParty";
 import { PinsDialog, QuoteBlock, previewText } from "./MessageExtras";
 import { ShareDialog } from "./Share";
-import { findMessage } from "../state/chat";
+import { findMessage, typingKey } from "../state/chat";
 import { RemindDialog } from "./Reminders";
 import { EncryptedAttachments } from "./EncryptedAttachments";
 import { E2EEBanner, SafetyDialog, useDMEncryption } from "./E2EEDialogs";
 import { e2ee, useE2EE } from "../lib/e2ee";
 import { channelLabel, channelTitle, dmPeerId, isDM } from "../lib/channel";
+import { isIntegrationBot } from "./Integrations";
+import { useXmasTop } from "../lib/xmasTop";
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
@@ -59,8 +62,14 @@ export function ChannelView({ channel, membersOpen, onToggleMembers, onOpenSetti
   const enc = useDMEncryption(channel);
   const [safetyOpen, setSafetyOpen] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
-  const { loadPins } = useChat();
+  const { loadPins, api, dispatch } = useChat();
   const pinCount = state.pins[channel.id]?.length ?? 0;
+  useEffect(() => {
+    api
+      .nicknames(channel.id)
+      .then((n) => dispatch({ type: "nicknames.loaded", channelId: channel.id, nicknames: n }))
+      .catch(() => {});
+  }, [api, channel.id, dispatch]);
   useEffect(() => {
     loadPins(channel.id).catch(() => {});
   }, [channel.id, loadPins]);
@@ -175,7 +184,7 @@ export function ChannelView({ channel, membersOpen, onToggleMembers, onOpenSetti
               <Icon name="users" size={16} />
               {channel.member_count}
             </button>
-            <button className="chip" onClick={onInvite} title="Mời người vào kênh" aria-label="Mời người vào kênh">
+            <button className="chip room-invite" onClick={onInvite} title="Mời người vào kênh" aria-label="Mời người vào kênh">
               <Icon name="userPlus" size={16} />
               <span className="btn-label">Mời</span>
             </button>
@@ -202,6 +211,8 @@ export function ChannelView({ channel, membersOpen, onToggleMembers, onOpenSetti
       )}
 
       {!direct && <GroupCallBanner channel={channel} />}
+      {!direct && <WatchPartyBanner channelId={channel.id} />}
+      {!direct && <WatchPartyPanel channelId={channel.id} />}
       <LiveGamesBar channelId={channel.id} />
       <MessageList channel={channel} />
       <TypingIndicator channelId={channel.id} />
@@ -232,6 +243,8 @@ export type Row =
   | { kind: "msg"; key: string; msg: Message; grouped: boolean }
   | { kind: "pending"; key: string; p: PendingMessage; grouped: boolean };
 
+const isFunEmbed = (e?: { type: string } | null) => e?.type === "throw" || e?.type === "nickname";
+
 export function buildRows(items: Message[], pending: PendingMessage[], meId: number): Row[] {
   const rows: Row[] = [];
   let prevUser: number | null = null;
@@ -252,8 +265,11 @@ export function buildRows(items: Message[], pending: PendingMessage[], meId: num
     prevTime = t;
   };
 
-  for (const m of items)
+  for (const m of items) {
     push(m.user_id, m.created_at, (grouped) => ({ kind: "msg", key: "m" + m.id, msg: m, grouped }));
+    // dòng trêu nhau (ném đồ, biệt danh) là một dòng gọn có tên riêng: tin kế tiếp không gộp vào nó
+    if (isFunEmbed(m.embed) && !m.deleted_at) prevUser = null;
+  }
   for (const p of pending)
     push(meId, p.createdAt, (grouped) => ({ kind: "pending", key: "p" + p.clientId, p, grouped }));
   return rows;
@@ -268,6 +284,13 @@ function MessageList({ channel }: { channel: Channel }) {
     [state.pending, channel.id],
   );
   const rows = useMemo(() => buildRows(cm.items, pending, state.me.id), [cm.items, pending, state.me.id]);
+  // Tin "vừa tới": id lớn hơn tin mới nhất lúc mở kênh. Chỉ những tin này trượt vào; tin tải lúc mở
+  // kênh hay tin cũ hơn (cuộn lên) thì hiện ngay, không nhấp nháy cả màn hình.
+  const arrivalFloor = useRef<{ ch: number; id: number } | null>(null);
+  if (cm.loaded && arrivalFloor.current?.ch !== channel.id) {
+    arrivalFloor.current = { ch: channel.id, id: cm.items.reduce((mx, m) => Math.max(mx, m.id), 0) };
+  }
+  const floorId = arrivalFloor.current?.ch === channel.id ? arrivalFloor.current.id : Infinity;
   const seen = useMemo(
     () => seenByMessage(cm.items, state.reads[channel.id], state.me.id),
     [cm.items, state.reads, channel.id, state.me.id],
@@ -307,16 +330,26 @@ function MessageList({ channel }: { channel: Channel }) {
     prev.current = { channelId: channel.id, firstKey, lastKey, height: el.scrollHeight };
   });
 
-  // Ảnh không rõ kích thước (webp…) tải xong làm danh sách cao lên: đang ở cuối thì bám theo.
-  // Sự kiện "load" không nổi bọt nên phải bắt ở pha capture bằng listener gốc.
+  // Nội dung tự cao lên sau khi đã cuộn xuống cuối mà danh sách không vẽ lại: xem trước link, video
+  // nhúng, ảnh không rõ kích thước, thẻ ván game, phông chữ… Đang ở cuối thì bám theo xuống cuối.
+  // (Trước chỉ bắt sự kiện "load" của ảnh nên mở kênh có link ở cuối là bị kẹt giữa chừng.)
+  const contentRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
-    const onLoad = () => {
+    const content = contentRef.current;
+    if (!el || !content) return;
+    const follow = () => {
       if (atBottom.current) el.scrollTop = el.scrollHeight;
+      if (prev.current) prev.current.height = el.scrollHeight;
     };
-    el.addEventListener("load", onLoad, true);
-    return () => el.removeEventListener("load", onLoad, true);
+    const ro = new ResizeObserver(follow);
+    ro.observe(content);
+    // sự kiện "load" không nổi bọt nên bắt ở pha capture (ảnh trong khung cố định không đổi cỡ khối)
+    el.addEventListener("load", follow, true);
+    return () => {
+      ro.disconnect();
+      el.removeEventListener("load", follow, true);
+    };
   }, []);
 
   const onScroll = () => {
@@ -361,9 +394,10 @@ function MessageList({ channel }: { channel: Channel }) {
         aria-live="polite"
         aria-relevant="additions"
       >
-        <div ref={topRef} />
-        {!cm.loaded ? (
-          <p className="messages-loading">Đang tải tin nhắn…</p>
+        <div ref={contentRef}>
+          <div ref={topRef} />
+          {!cm.loaded ? (
+          <MessagesSkeleton />
         ) : (
           <>
             {cm.hasMore ? (
@@ -400,10 +434,11 @@ function MessageList({ channel }: { channel: Channel }) {
                 return (
                   <Fragment key={r.key}>
                     <MessageRow
+                      arrived={r.msg.id > floorId && r.msg.user_id !== state.me.id}
                       mine={r.msg.user_id === state.me.id}
                       mentioned={!!r.msg.mentions?.includes(state.me.id)}
                       grouped={r.grouped}
-                      name={displayName(user)}
+                      name={shownName(user, state.nicknames[channel.id])}
                       avatarUser={user}
                       time={r.msg.created_at}
                       content={r.msg.content}
@@ -419,9 +454,10 @@ function MessageList({ channel }: { channel: Channel }) {
               return (
                 <MessageRow
                   key={r.key}
+                  arrived
                   mine
                   grouped={r.grouped}
-                  name={displayName(me)}
+                  name={shownName(me, state.nicknames[channel.id])}
                   avatarUser={me}
                   time={r.p.createdAt}
                   content={r.p.content}
@@ -433,6 +469,7 @@ function MessageList({ channel }: { channel: Channel }) {
             })}
           </>
         )}
+        </div>
       </div>
 
       {showJump && (
@@ -511,6 +548,8 @@ function SeenBy({ userIds }: { userIds: number[] }) {
 
 type RowProps = {
   mine: boolean;
+  /** Tin vừa tới khi đang mở kênh (hoặc tin mình đang gửi): trượt nhẹ vào. */
+  arrived?: boolean;
   mentioned?: boolean;
   grouped: boolean;
   name: string;
@@ -532,7 +571,8 @@ type RowProps = {
 
 export function MessageRow(props: RowProps) {
   const { mine, mentioned, grouped, name, avatarUser, time, content, attachments, pending, message, roleBadge } = props;
-  const { state, dispatch, setReply, pinMessage } = useChat();
+  const { state, dispatch, setReply, pinMessage, api } = useChat();
+  const xmasTop = useXmasTop(api.farmXmasTop);
   const compact = useMediaQuery(COMPACT_QUERY);
   const [pickerAnchor, setPickerAnchor] = useState<HTMLElement | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -580,11 +620,15 @@ export function MessageRow(props: RowProps) {
   useEffect(() => {
     if (highlighted) rowRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [highlighted, hl?.at]);
+  // trêu nhau: một dòng gọn "🌹 Nam ném hoa hồng vào bạn", không avatar, không tiêu đề
+  const funRow = !deleted && !editing && isFunEmbed(embed);
   const failed = pending?.status === "failed";
   const uploading = pending && pending.status === "sending" && pending.files?.length;
   const cls = [
     "msg",
-    grouped && "msg-grouped",
+    props.arrived && "is-arrived",
+    (grouped || funRow) && "msg-grouped",
+    funRow && "msg-funrow",
     mine && "msg-mine",
     mentioned && "msg-mentioned",
     pending && "msg-pending",
@@ -601,7 +645,7 @@ export function MessageRow(props: RowProps) {
   return (
     <article className={cls} {...longPress} ref={rowRef} data-msg-id={message?.id}>
       <div className="msg-gutter">
-        {grouped ? (
+        {grouped || funRow ? (
           <time className="msg-gutter-time" dateTime={time} title={formatFull(time)}>
             {formatTime(time)}
           </time>
@@ -610,12 +654,18 @@ export function MessageRow(props: RowProps) {
         )}
       </div>
       <div className="msg-main">
-        {!grouped && (
+        {!grouped && !funRow && (
           <header className="msg-head">
             <span className="msg-user" style={{ color: avatarUser ? `var(--u${(avatarUser.id % 6) + 1})` : undefined }}>
               {name}
               {isAIUser(avatarUser) && <span className="bot-tag">AI</span>}
+              {isIntegrationBot(avatarUser) && <span className="bot-tag is-integration">BOT</span>}
               {roleBadge}
+              {avatarUser && xmasTop.has(avatarUser.id) && (
+                <span className="bot-tag is-xmas" title="Top kẹo Noel">
+                  🎄 Top Noel
+                </span>
+              )}
             </span>
             <time className="msg-time" dateTime={time} title={formatFull(time)}>
               {formatTime(time)}
@@ -662,7 +712,22 @@ export function MessageRow(props: RowProps) {
         ) : message?.game ? (
           <GameCard message={message} />
         ) : embed ? (
-          <EmbedView embed={embed} channelId={message?.channel_id} userId={message?.user_id} />
+          <EmbedView
+            embed={embed}
+            channelId={message?.channel_id}
+            userId={message?.user_id}
+            messageId={message?.id}
+            actor={
+              funRow ? (
+                <strong
+                  className="msg-fun-actor"
+                  style={{ color: avatarUser ? `var(--u${(avatarUser.id % 6) + 1})` : undefined }}
+                >
+                  {name}
+                </strong>
+              ) : undefined
+            }
+          />
         ) : (
           text &&
           (isAIUser(avatarUser) ? (
@@ -681,7 +746,9 @@ export function MessageRow(props: RowProps) {
           attachments.length > 0 &&
           props.onOpenImage && <Attachments attachments={attachments} onOpenImage={props.onOpenImage} />
         )}
-        {pending?.files && pending.files.length > 0 && <LocalFiles files={pending.files} />}
+        {pending?.files && pending.files.length > 0 && (
+          <LocalFiles files={pending.files} progress={uploading ? (pending.progress ?? 0) : undefined} />
+        )}
         {message && <ReactionBar message={message} onAdd={setPickerAnchor} />}
         {message && props.onOpenThread && <ThreadSummaryLink message={message} onOpen={props.onOpenThread} />}
 
@@ -702,9 +769,12 @@ export function MessageRow(props: RowProps) {
               role="progressbar"
               aria-valuenow={Math.round((pending.progress ?? 0) * 100)}
             >
-              <span className="upload-bar">
-                <span style={{ width: `${Math.round((pending.progress ?? 0) * 100)}%` }} />
-              </span>
+              {/* có ảnh xem trước thì thanh tiến trình đã nằm trên ảnh: không vẽ thêm thanh thứ hai */}
+              {!pending.files?.some((f) => /^image\/(png|jpeg|gif|webp)$/.test(f.type)) && (
+                <span className="upload-bar">
+                  <span style={{ width: `${Math.round((pending.progress ?? 0) * 100)}%` }} />
+                </span>
+              )}
               <span className="msg-state">
                 {(pending.progress ?? 0) >= 1
                   ? "Đang xử lý…"
@@ -783,10 +853,11 @@ function DMIntro({ channel }: { channel: Channel }) {
 
 /* ---------- Đang gõ ---------- */
 
-function TypingIndicator({ channelId }: { channelId: number }) {
+/** Ai đang gõ ở dòng chính của kênh, hoặc trong một luồng nếu truyền parentId. */
+export function TypingIndicator({ channelId, parentId }: { channelId: number; parentId?: number }) {
   const { state } = useChat();
-  const ids = Object.keys(state.typing[channelId] ?? {}).map(Number);
-  const names = ids.map((id) => displayName(state.users[id]));
+  const ids = Object.keys(state.typing[typingKey(channelId, parentId)] ?? {}).map(Number);
+  const names = ids.map((id) => shownName(state.users[id], state.nicknames[channelId]));
 
   let text = "";
   if (names.length === 1) text = `${names[0]} đang gõ…`;
@@ -805,6 +876,31 @@ function TypingIndicator({ channelId }: { channelId: number }) {
           {text}
         </>
       )}
+    </div>
+  );
+}
+
+/** Khung xương lúc đang tải tin của kênh: giữ đúng dáng một khung chat thay cho dòng chữ trơn. */
+const SKELETON_ROWS = [
+  [62, 38],
+  [44, 0],
+  [78, 55],
+  [35, 0],
+  [58, 30],
+];
+function MessagesSkeleton() {
+  return (
+    <div className="msg-skeleton" role="status" aria-label="Đang tải tin nhắn">
+      {SKELETON_ROWS.map(([a, b], i) => (
+        <div key={i} className="msg-skeleton-row" style={{ animationDelay: `${i * 0.08}s` }}>
+          <span className="sk sk-avatar" />
+          <span className="msg-skeleton-lines">
+            <span className="sk sk-name" />
+            <span className="sk" style={{ width: `${a}%` }} />
+            {b > 0 && <span className="sk" style={{ width: `${b}%` }} />}
+          </span>
+        </div>
+      ))}
     </div>
   );
 }
